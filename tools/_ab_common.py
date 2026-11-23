@@ -11,7 +11,10 @@
   · 每档一份独立真库快照（_abroot.snapshot_root），否则上一档的 inject_count
     会进下一档的排序分；
   · 分母由基准档的 leak 判定锁定，各档同分母；
-  · 判据写死：Δrate>0 且 Δ噪声<=0 且 Δ耗时<=50ms 才考虑改默认档；
+  · 判据写死（R1147 口径）：Δrate>0 且 Δ显式判负噪声<=0 且 挤掉合格答案=0
+    且 Δp50<=50ms 且 配对 bootstrap 下界>0 才考虑改默认档；
+    绝对噪声格只作诊断——它把未标注当不相关，会结构性挡下扩召回（B135）；
+  · 历史脚本（R900–R1078 自带骨架那批）的旧判据不追溯改写，复评一律走本模块；
   · 结果同时落 .json（机器可读，供后续轮次复算，不用重跑真库）。
 
 apply(value) 负责切常量，restore() 负责还原；两者都由调用方给，框架不猜
@@ -126,9 +129,50 @@ def paired_verdict(base_per_case, cand_per_case) -> dict:
             "boot_lo": lo, "boot_hi": hi, "n_pairs": len(deltas)}
 
 
+def judged_noise(prompt, got, bodies) -> int:
+    """R1147：只数**显式判负**的格（正文抄题面达下限），未标注不算不相关。
+
+    旧口径把 top3 里所有非合格集成员都记成噪声，等于 IR 的 incomplete-judgment
+    偏置：补空位的扩召回一律被判 KEEP-OFF（B135）。bpref 只让已判定文档参与评价，
+    prime metric（P'@5/nDCG'）先剔除未判定文档再算——同一原则。
+    本仓唯一的显式判负信号就是题面泄漏（recall_eval._classify）。
+    """
+    floor = ev.leak_floor(prompt)
+    return sum(1 for k, cid in got
+               if ev.leak_span(prompt, bodies.get((k, cid), "")) >= floor)
+
+
+def displaced_golden(base_got, cand_got, golden) -> int:
+    """R1147：合格答案被挤出评分窗的条数——不靠新标注就能量到的真损害。"""
+    cand = set(cand_got)
+    return sum(1 for pair in set(base_got) if pair in golden and pair not in cand)
+
+
+def golden_set(case) -> set:
+    """两路的合格集归一：记忆路 ("mem",id)/[(k,id),…]，记录路 id/[id,…]。"""
+    want = case[1]
+    if isinstance(want, int):
+        return {("rec", want)}
+    if isinstance(want, (tuple, list, set)) and want and all(
+            isinstance(v, int) for v in want):
+        return {("rec", int(v)) for v in want}
+    return set(ev._accepts(want))
+
+
+def gate_pass(*, delta_rate, delta_noise_judged, displaced,
+              delta_p50_ms, boot_lo) -> bool:
+    """R1147 主判据：真提升 + 不抄题面 + 不挤掉合格答案 + 不超时 + 配对下界为正。
+
+    绝对噪声格降为诊断量（仍打印），不再当闸门——它把未标注当不相关。
+    """
+    return (delta_rate > 0 and delta_noise_judged <= 0 and displaced == 0
+            and delta_p50_ms <= 50 and boot_lo > 0)
+
+
 def _one(root, cases, state, leak_ids, label, judge):
     counts = defaultdict(int)
     noise, elapsed, per_case = 0, [], []
+    noise_judged, got_map = 0, {}
     for i, case in enumerate(cases, 1):
         if i in leak_ids:
             continue
@@ -146,6 +190,14 @@ def _one(root, cases, state, leak_ids, label, judge):
         cls, n_noise, got = judge(root, case, res)
         counts[cls] += 1
         noise += n_noise
+        bodies = {}
+        for k in ("mem", "rec"):
+            ids = [cid for kk, cid in got if kk == k]
+            if ids:
+                bodies.update({(k, cid): txt
+                               for cid, txt in ev._bodies(root, k, ids).items()})
+        noise_judged += judged_noise(prompt, got, bodies)
+        got_map[i] = list(got)
         per_case.append((i, cls, [f"{k}#{v}" for k, v in got]))
     scored = sum(counts.values()) - counts["leak"]
     rate = (counts["hit"] / scored * 100) if scored else 0.0
@@ -157,6 +209,7 @@ def _one(root, cases, state, leak_ids, label, judge):
                sorted(elapsed, key=lambda t: -t[1])[:3]]
     return {"label": label, "hit": counts["hit"], "scored": scored,
             "rate": round(rate, 1), "counts": dict(counts), "noise": noise,
+            "noise_judged": noise_judged, "got_map": got_map,
             "avg_ms": round(sum(ms) / len(ms) if ms else 0.0, 1),
             # R1090：判据改用 p50。均值会被进程预热 / GC / 首次语义编码的
             # 离群点拉偏（R1089 同批十档 Δ均值在 +4.6~+89.1ms 之间乱跳，
@@ -222,25 +275,39 @@ def run_ab(*, label: str, configs: list, apply, restore,
             dt = round(r["p50_ms"] - base["p50_ms"], 1)
             dt_avg = round(r["avg_ms"] - base["avg_ms"], 1)
             pv = paired_verdict(base["per_case"], r["per_case"])
-            # R1092 主判据：点估计为正 + 噪声不增 + p50 不超线 + 配对 bootstrap 下界 > 0。
-            # McNemar p 只作诊断（小样本功效有限，不当唯一闸门）。
-            ok = dr > 0 and dn <= 0 and dt <= 50 and pv["boot_lo"] > 0
+            displaced = 0
+            for i, cls, _ in r["per_case"]:
+                if cls == "ERROR" or i not in base["got_map"] or i not in r["got_map"]:
+                    continue
+                displaced += displaced_golden(base["got_map"][i], r["got_map"][i],
+                                              golden_set(cases[i - 1]))
+            dnj = r["noise_judged"] - base["noise_judged"]
+            # R1147 主判据：绝对噪声格把未标注当不相关（B135），改判显式判负 +
+            # 合格答案被挤掉双闸；绝对格数仍打印，只作诊断。
+            ok = gate_pass(delta_rate=dr, delta_noise_judged=dnj, displaced=displaced,
+                           delta_p50_ms=dt, boot_lo=pv["boot_lo"])
             r["verdict"] = {"delta_rate": dr, "delta_noise": dn,
+                            "delta_noise_judged": dnj, "displaced": displaced,
                             "delta_ms": dt, "delta_avg_ms": dt_avg,
                             "gained": gained, "lost": lost, "pass": ok, **pv}
             buf.write(f"  {str(r['label']):<16} Δrate={dr:+5.1f}pp  "
-                      f"Δ噪声={dn:+3d}  Δp50={dt:+6.1f}ms (Δ均值={dt_avg:+6.1f}ms)  "
+                      f"Δ判负噪声={dnj:+3d}  挤掉合格={displaced:2d}  "
+                      f"Δ噪声={dn:+3d}(诊断)  Δp50={dt:+6.1f}ms (Δ均值={dt_avg:+6.1f}ms)  "
                       f"{'PASS' if ok else 'KEEP-OFF'}  "
                       f"转命中={gained}  转丢失={lost}\n"
                       f"{'':<18} 配对：g={pv['gain_n']} l={pv['loss_n']} "
                       f"McNemar p={pv['mcnemar_p']:.4f} · "
                       f"bootstrap95%=[{pv['boot_lo']:+.4f},{pv['boot_hi']:+.4f}] "
                       f"(n={pv['n_pairs']}, seed=0)\n")
-        buf.write("\n判据（R1092 升级）：Δrate>0 且 Δ噪声<=0 且 **Δp50<=50ms** 且 "
-                  "**配对 bootstrap 95% 区间下界 > 0** 才考虑改默认档。\n"
+        buf.write("\n判据（R1147 升级）：Δrate>0 且 **Δ显式判负噪声<=0** 且 "
+                  "**挤掉合格答案=0** 且 Δp50<=50ms 且 配对 bootstrap 95% 下界>0 "
+                  "才考虑改默认档。\n"
+                  "显式判负 = 正文抄题面达下限；未标注项不计噪声（bpref / prime metric "
+                  "的不完全标注口径）。绝对噪声格只作诊断，不当闸门。\n"
                   "McNemar p 与均值/p90 只作诊断；不显著 ≠ 无效，只等于「证据不足，不改默认」。\n"
                   "口径沿革：R1074–R1087 用 Δ均值且无配对检验；R1090 起改 Δp50；"
-                  "R1092 起加配对检验。**历史结论不可与新口径直接比，也不追溯改写。**\n")
+                  "R1092 起加配对检验；R1147 起噪声改不完全标注口径。"
+                  "**历史结论不可与新口径直接比，也不追溯改写。**\n")
     finally:
         restore()
 

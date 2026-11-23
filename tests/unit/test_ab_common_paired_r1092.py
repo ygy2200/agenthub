@@ -63,5 +63,10 @@ def test_verdict_with_one_loss_may_include_zero():
 
 def test_gate_requires_bootstrap_lower_bound():
     src = (ROOT / "tools" / "_ab_common.py").read_text(encoding="utf-8")
-    assert 'pv["boot_lo"] > 0' in src
+    assert 'boot_lo=pv["boot_lo"]' in src
     assert "McNemar p" in src
+    # R1147：闸门搬进 gate_pass，下界要求必须仍然咬得住（行为断言比文本更硬）
+    assert ab.gate_pass(delta_rate=5.0, delta_noise_judged=0, displaced=0,
+                        delta_p50_ms=1.0, boot_lo=0.0) is False
+    assert ab.gate_pass(delta_rate=5.0, delta_noise_judged=0, displaced=0,
+                        delta_p50_ms=1.0, boot_lo=-0.01) is False
