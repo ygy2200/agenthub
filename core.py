@@ -1371,6 +1371,15 @@ def hook_copy_drift(src_dir: str = "", dst_dir: str = "") -> list:
     return stale
 
 
+def _write_hook_copy(src: Path, dst: Path) -> None:
+    """把一份钩子副本写成源文件的内容；单测替换它即可模拟「目标被占用」。
+
+    R1152：单独抽出来是为了让「刷失败」可被注入测试——真实占用（Windows 上
+    node 持有 .mjs 句柄）很难在用例里稳定复现，但吞掉 OSError 的路径必须被咬住。
+    """
+    dst.write_bytes(src.read_bytes())
+
+
 def refresh_installed_hooks(src_dir: str = "", dst_dir: str = "") -> tuple:
     """把运行时目录里最新的钩子脚本刷进 ~/.agenthub/hooks/ 里**已经存在**的副本。
 
@@ -1378,24 +1387,30 @@ def refresh_installed_hooks(src_dir: str = "", dst_dir: str = "") -> tuple:
     发布不可能每次都跑，于是「源码改了 + deploy 完」仍不等于线上生效（R833 实测：
     .mjs 里修好命令换行，deploy 15/15 全绿，线上钩子还是旧的那份）。这里只覆盖
     已经挂着的脚本，没装的不新建，所以不会把用户没启用的钩子偷偷激活。
-    src_dir/dst_dir 仅供回归注入，生产不传。返回 (刷新了的文件名, 跳过无变化的)。
+    src_dir/dst_dir 仅供回归注入，生产不传。
+
+    R1152：返回 (刷新了的文件名, 跳过无变化的, 失败清单[{name,error}])。旧实现用
+    `except OSError: continue` 吞掉写入失败、只返回两个列表，deploy 于是把
+    「已挂载但刷不动，线上还在跑旧副本」读成「没挂载所以没刷新」——B044 要掐的正是
+    这种静默空转。失败必须带名字与原因，且单独一类，不与「未挂载」混报。
     """
     src = Path(src_dir) if src_dir else _runtime_dir()
     dst = Path(dst_dir) if dst_dir else Path.home() / ".agenthub" / "hooks"
-    refreshed, unchanged = [], []
+    refreshed, unchanged, failed = [], [], []
     for name in HOOK_SCRIPT_FILES:
         s, d = src / name, dst / name
         if not s.is_file() or not d.is_file():
             continue                      # 没挂载 / 源文件缺失：不新建，也不报错
         try:
             if s.read_bytes() != d.read_bytes():
-                d.write_bytes(s.read_bytes())
+                _write_hook_copy(s, d)
                 refreshed.append(name)
             else:
                 unchanged.append(name)
-        except OSError:                   # 刷不动（只读/占用）不影响已完成的 server 部署
-            continue
-    return refreshed, unchanged
+        except OSError as exc:            # 刷不动（只读/占用）不影响已完成的 server 部署，
+            failed.append({"name": name,  # 但必须点名，不许静默当成「未挂载」
+                           "error": f"{type(exc).__name__}: {exc.strerror or exc}"})
+    return refreshed, unchanged, failed
 
 
 def _hook_node() -> str:

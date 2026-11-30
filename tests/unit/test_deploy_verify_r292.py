@@ -16,7 +16,7 @@ _REAL_REFRESH = core.refresh_installed_hooks   # autouse 夹具会换掉属性�
 @pytest.fixture(autouse=True)
 def _keep_real_hooks_untouched(monkeypatch):
     """本文件的用例只验部署校验，不许把真 ~/.agenthub/hooks 当靶子刷一遍。"""
-    monkeypatch.setattr(core, "refresh_installed_hooks", lambda *a, **k: ([], []))
+    monkeypatch.setattr(core, "refresh_installed_hooks", lambda *a, **k: ([], [], []))
 
 
 def test_deploy_runs_diff_and_passes(tmp_path, capsys, monkeypatch):
@@ -78,8 +78,9 @@ def test_refresh_installed_hooks_only_touches_mounted_copies(tmp_path):
         (src / name).write_text("NEW", encoding="utf-8")
     (dst / "brain_inject.mjs").write_text("OLD", encoding="utf-8")   # 已挂载且落后
     (dst / "brain_recall.mjs").write_text("NEW", encoding="utf-8")   # 已挂载且一致
-    refreshed, unchanged = _REAL_REFRESH(str(src), str(dst))
+    refreshed, unchanged, failed = _REAL_REFRESH(str(src), str(dst))
     assert refreshed == ["brain_inject.mjs"], (refreshed, unchanged)
+    assert failed == []                           # 这两份都没占用，不许报失败
     assert "brain_recall.mjs" in unchanged
     assert (dst / "brain_inject.mjs").read_text(encoding="utf-8") == "NEW"
     for name in core.HOOK_SCRIPT_FILES:
@@ -92,10 +93,11 @@ def test_deploy_prints_hook_refresh(tmp_path, capsys, monkeypatch):
     """deploy 的输出必须说清钩子刷了几个——只报 server 一致会让人以为全线生效。"""
     monkeypatch.setattr(core, "deploy_server", lambda: ("py", str(tmp_path / "srv")))
     monkeypatch.setattr(core, "refresh_installed_hooks",
-                        lambda *a, **k: (["brain_error_recall.mjs"], ["brain_inject.mjs"]))
+                        lambda *a, **k: (["brain_error_recall.mjs"], ["brain_inject.mjs"], []))
     monkeypatch.setattr(ops, "run_check",
                         lambda *a, **k: {"ok": True, "summary": "15/15 与部署一致", "detail": []})
     rc = cli.main(["deploy", "--root", str(tmp_path)])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "钩子副本：刷新 1 个（brain_error_recall.mjs）" in out, out
+    assert "失败" not in out                      # 没失败时不许刷失败行

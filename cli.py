@@ -471,9 +471,15 @@ def cmd_deploy(root: str) -> int:
         print("部署失败（找不到可用 python 或写入失败）")
         return 1
     print(f"已部署 MCP server -> {server}")
-    refreshed, unchanged = core.refresh_installed_hooks()
+    refreshed, unchanged, failed = core.refresh_installed_hooks()
     print(f"  钩子副本：刷新 {len(refreshed)} 个{('（' + ', '.join(refreshed) + '）') if refreshed else ''}"
           f"，未变 {len(unchanged)} 个，未挂载的不新建")
+    if failed:
+        # R1152：刷失败 ≠ 未挂载。Windows 上 .mjs 被 node 占用时写不进去，
+        # 若不点名，读输出的人会以为「本来就没挂」，线上继续跑旧副本。
+        names = "；".join(f"{f['name']}（{f['error']}）" for f in failed)
+        print(f"  ✗ 钩子副本刷失败 {len(failed)} 个：{names}")
+        print("    这些钩子线上仍在跑旧副本：关掉占用该文件的进程（如 node/宿主编辑器）后重跑 deploy")
     import ops  # 同目录
     r = ops.run_check("deploy_diff", str(Path(__file__).resolve().parent), "")
     print(f"  {r['summary']}")
