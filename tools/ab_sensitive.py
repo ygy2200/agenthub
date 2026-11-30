@@ -21,6 +21,7 @@ R1149 量化出功效瓶颈：95 条计分样本只有 2 条类别翻转，真�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -124,12 +125,21 @@ def enrich_report(artifact: str, summary: dict) -> dict:
     R1150 首版拿 gate0 的子集比例除以生产档的全集 2.11% 报「8.9 倍」——分子分母不同档，
     倍数是凑出来的，已改。增益从 per_case 独立复算，再与 harness 自己的 verdict 对账，
     不一致显式标 agree_with_verdict=False，不静默采信任一方。
+
+    R1151：liftable 里出现**基准档 per_case 之外**的题号时直接抛错。旧明细（16 条、
+    含被 leak 排除的例8）就是这样把污染题算进分母、把所需抬回比例算低的；分母由
+    基准档锁定（R1074），越界的题号只能是明细过期或口径错，不许静默计入。
     """
     d = json.loads(Path(artifact).read_text(encoding="utf-8"))
     off = d["results"][0]                      # harness 纪律：results[0] = off
     lift = set(summary["liftable_cases"])
     n_sub = len(lift)
     base = {int(i): c for i, c, _ in (off.get("per_case") or [])}
+    outside = sorted(i for i in lift if i not in base)
+    if outside:
+        raise ValueError(
+            f"liftable 题 {outside} 不在基准档 per_case 里：明细与工件不同批，"
+            f"或污染题混进了富集集（分母由基准档锁定）")
     plan = summary.get("plan") or enrichment_plan(n_sub)
     configs = []
     for res in d["results"][1:]:
@@ -191,6 +201,84 @@ def enrich_report(artifact: str, summary: dict) -> dict:
     return {"liftable_cases": sorted(lift), "subset_n": n_sub, "plan": plan,
             "configs": configs, "best_subset_flip_rate": best,
             "expansion": expansion}
+
+
+def artifact_sha256(artifact) -> str:
+    """评测工件的 sha256，用来把明细钉死在「同一批」上。"""
+    return hashlib.sha256(Path(artifact).read_bytes()).hexdigest()
+
+
+def detail_path(artifact):
+    """明细路径恒在工件旁边（与 R1150 一致），不随 cwd 漂移。"""
+    return Path(artifact).resolve().with_suffix(".sensitive.json")
+
+
+def check_summary(summary: dict, rows=None) -> list:
+    """明细自检：返回问题列表，空列表=可落盘/可用。
+
+    R1151 现场教训：13:26 那份旧明细写的是 `liftable=16`（含被 leak 排除的例8），
+    而 13:38 修好后的跑写到了另一个目录，两份同名文件共存；`--enrich` 按路径取到
+    哪份就用哪份，没有任何一份能证明自己是**当前工件**跑出来的。
+    """
+    problems = []
+    counts = summary.get("counts") or {}
+    total = int(summary.get("total") or 0)
+    try:
+        summed = sum(int(v) for v in counts.values())
+    except (TypeError, ValueError):
+        return ["counts 里有非整数"]
+    if summed != total:
+        problems.append(f"各桶之和 {summed} ≠ 题数 {total}")
+    lift = [int(x) for x in (summary.get("liftable_cases") or [])]
+    if len(set(lift)) != len(lift):
+        problems.append(f"liftable 题号有重复：{lift}")
+    if int(counts.get("liftable", 0)) != len(lift):
+        problems.append(f"counts.liftable={counts.get('liftable')} 与清单长度 {len(lift)} 不符")
+    known = {r["case"] for r in rows} if rows is not None else set(lift)
+    unknown = sorted(set(lift) - known)
+    if unknown:
+        problems.append(f"liftable 含明细里没有的题号 {unknown}")
+    if rows is not None:
+        leak = {r["case"] for r in rows if r.get("bucket") == "excluded_leak"}
+        bad = sorted(set(lift) & leak)
+        if bad:
+            problems.append(f"liftable 含被 leak 排除的污染题 {bad}（分母游戏，禁止）")
+    return problems
+
+
+def write_detail(artifact, root: str, summary: dict, rows: list):
+    """落明细：先自检，再带工件指纹写盘。自检不过就抛错，不写坏件。"""
+    problems = check_summary(summary, rows)
+    if problems:
+        raise ValueError("明细自检失败：" + "；".join(problems))
+    p = detail_path(artifact)
+    payload = {"schema": 2, "root": root,
+               "artifact": {"path": str(Path(artifact).resolve()),
+                            "sha256": artifact_sha256(artifact)},
+               "summary": summary, "rows": rows}
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    return p
+
+
+class StaleDetailError(RuntimeError):
+    """明细与当前工件不是同一批（或缺指纹/自检不过）——拒绝使用，绝不静默照算。"""
+
+
+def load_detail(artifact) -> dict:
+    """读明细并核验「同一批」：指纹不符/缺指纹/自检不过一律抛 StaleDetailError。"""
+    p = detail_path(artifact)
+    if not p.is_file():
+        raise StaleDetailError(f"明细不存在：{p}")
+    d = json.loads(p.read_text(encoding="utf-8"))
+    meta = d.get("artifact") or {}
+    if not meta.get("sha256"):
+        raise StaleDetailError(f"明细 {p.name} 没有工件指纹（R1151 之前的旧格式）")
+    if meta["sha256"] != artifact_sha256(artifact):
+        raise StaleDetailError(f"明细 {p.name} 与工件不同批（指纹不符）")
+    problems = check_summary(d.get("summary") or {}, d.get("rows"))
+    if problems:
+        raise StaleDetailError("明细自检不过：" + "；".join(problems))
+    return d
 
 
 def screen(root: str, artifact: str, cases=None) -> list:
@@ -306,11 +394,18 @@ def main(argv=None) -> int:
     root = argv[1] if len(argv) > 1 else ""
     import recall_eval as ev
     root = root or str(ev._brain_root())
-    det_path = Path(art).with_suffix(".sensitive.json")
+    det_path = detail_path(art)
     if enrich_only:
-        # 富集报告只吃已落盘的分桶明细，不重跑探针（也就不会再读库）
-        s = json.loads(det_path.read_text(encoding="utf-8"))["summary"]
-        print_enrich(enrich_report(art, s))
+        # 富集报告只吃已落盘的分桶明细，不重跑探针（也就不会再读库）。
+        # 但必须核验明细是不是**这一份工件**跑出来的：旧明细会把 liftable 报成 16 条
+        # （含被 leak 排除的例8），照算就是分母游戏（R1151 现场实锤）。
+        try:
+            det = load_detail(art)
+        except (StaleDetailError, OSError, ValueError) as exc:
+            print(f"✗ 明细不可用：{exc}")
+            print(f"  先重算：python tools/ab_sensitive.py {art}")
+            return 2
+        print_enrich(enrich_report(art, det["summary"]))
         return 0
     rows = screen(root, art)
     s = summarize(rows)
@@ -325,9 +420,8 @@ def main(argv=None) -> int:
         if r["bucket"] in ("liftable", "needs_review"):
             print(f"  例{r['case']:>3} mem#{r['id']} stage={r['stage']} "
                   f"池内名次={r['pool_rank']}/{r['pool_size']} | {r['prompt'][:44]}")
-    det_path.write_text(json.dumps({"root": root, "summary": s, "rows": rows},
-                                   ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"明细已落 {det_path}")
+    det_path = write_detail(art, root, s, rows)
+    print(f"明细已落 {det_path}（含工件指纹）")
     rep = enrich_report(art, s)
     Path(art).with_suffix(".enrich.json").write_text(
         json.dumps(rep, ensure_ascii=False, indent=1), encoding="utf-8")
